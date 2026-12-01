@@ -3,6 +3,7 @@ set -eu
 
 CONFIG_PATH="/usr/local/etc/xray/config.json"
 LOG_PATH="/var/log/xray/xray.log"
+SS_METHOD="2022-blake3-aes-128-gcm"
 # sudo 自动检测
 if command -v sudo >/dev/null 2>&1; then
   SUDO="sudo"
@@ -10,15 +11,15 @@ else
   SUDO=""
 fi
 
-# 生成 128 bit 随机密码。优先使用 OpenSSL，缺少 OpenSSL 时使用内核
-# CSPRNG（/dev/urandom）；不使用可预测的固定回退值。
+# 生成 SS2022 所需的 16 字节 PSK（base64，24字符）。
+# 不再使用旧 AEAD 的 hex 密码；必须与 2022-blake3-aes-128-gcm 配套。
 generate_password() {
   if command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 16
-  elif command -v od >/dev/null 2>&1 && [ -r /dev/urandom ]; then
-    od -An -N16 -tx1 /dev/urandom | tr -d ' \n' | cut -c1-32
+    openssl rand -base64 16 | tr -d '\r\n'
+  elif [ -r /dev/urandom ] && command -v base64 >/dev/null 2>&1; then
+    head -c 16 /dev/urandom | base64 | tr -d '\r\n'
   else
-    echo "无法生成安全随机密码：缺少 openssl、od 或 /dev/urandom" >&2
+    echo "无法生成安全随机密钥：缺少 openssl 或 base64+/dev/urandom" >&2
     return 1
   fi
 }
@@ -68,10 +69,10 @@ configure() {
   fi
 
   if [ ! -f "$CONFIG_PATH" ]; then
-    $SUDO mkdir -p "$(dirname "$CONFIG_PATH")"
+    $SUDO mkdir -p "$(dirname "$CONFIG_PATH")" "$(dirname "$LOG_PATH")"
     $SUDO touch "$CONFIG_PATH"
-    $SUDO chown -R nobody:nogroup $(dirname "$CONFIG_PATH")
-    $SUDO chown -R nobody:nogroup "(dirname "$LOG_PATH")"
+    $SUDO chown -R nobody:nogroup "$(dirname "$CONFIG_PATH")"
+    $SUDO chown -R nobody:nogroup "$(dirname "$LOG_PATH")"
     GEN_UUID=$(/usr/local/bin/xray uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || true)
     if [ -z "$GEN_UUID" ]; then
       GEN_UUID=$(hexdump -n 16 -e '4/1 "%02x" "-" 2/1 "%02x" "-" 2/1 "%02x" "-" 2/1 "%02x" "-" 6/1 "%02x"' /dev/urandom 2>/dev/null || echo "c2f9d863-8a3c-4e8a-9f12-0b1a2c3d4e5f")
@@ -121,12 +122,12 @@ configure() {
       if [ -n "$SS_PORT_INPUT" ]; then
         SS_ENABLED=true
         SS_PORT=$(echo "$SS_PORT_INPUT" | xargs)
-        read -p "请输入 Shadowsocks 密码（留空自动生成）: " SS_PASSWORD
+        read -p "请输入 Shadowsocks 密码（SS2022 PSK，留空自动生成 openssl rand -base64 16）: " SS_PASSWORD
         SS_PASSWORD=$(printf '%s' "$SS_PASSWORD" | tr -d '\r\n')
         if [ -z "$SS_PASSWORD" ]; then
           SS_PASSWORD=$(generate_password)
-        elif ! printf '%s' "$SS_PASSWORD" | grep -Eq '^[A-Za-z0-9._~-]{16,}$'; then
-          echo "密码必须至少 16 位，且只能包含字母、数字、点、下划线、波浪线或连字符。" >&2
+        elif ! printf '%s' "$SS_PASSWORD" | grep -Eq '^[A-Za-z0-9+/=_-]{22,64}$'; then
+          echo "SS2022 密钥必须是 base64（16字节约24字符，用 openssl rand -base64 16 生成）。" >&2
           return 1
         fi
       fi
@@ -194,7 +195,7 @@ configure() {
       \"protocol\": \"shadowsocks\",
       \"settings\": {
         \"network\": \"tcp,udp\",
-        \"method\": \"chacha20-ietf-poly1305\",
+        \"method\": \"$SS_METHOD\",
         \"password\": \"$SS_PASSWORD\"
       }
     }"
@@ -239,7 +240,7 @@ EOF
   echo "配置路径: $CONFIG_PATH"
   if [ "${SS_ENABLED:-false}" = true ]; then
     echo "Shadowsocks 端口: $SS_PORT"
-    echo "Shadowsocks 加密: chacha20-ietf-poly1305"
+    echo "Shadowsocks 加密: $SS_METHOD"
     echo "Shadowsocks 密码: $SS_PASSWORD"
   fi
   if [ -n "${VLESS_LINK:-}" ]; then
