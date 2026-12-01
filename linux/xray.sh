@@ -24,6 +24,34 @@ generate_password() {
   fi
 }
 
+# systemd 官方 service 以 User=xray Group=xray 运行：
+# 配置目录需 750 root:xray，config.json 需 640 root:xray，
+# 日志目录需 700 xray:xray。否则 restart 必 permission denied。
+fix_permissions() {
+  if ! id xray >/dev/null 2>&1; then
+    echo "警告：未找到 xray 用户，尝试创建..."
+    $SUDO systemd-sysusers - <<'EOF'
+u xray - "Xray" /var/empty
+EOF
+  fi
+  $SUDO mkdir -p "$(dirname "$CONFIG_PATH")" "$(dirname "$LOG_PATH")"
+  $SUDO chown root:xray "$(dirname "$CONFIG_PATH")"
+  $SUDO chmod 750 "$(dirname "$CONFIG_PATH")"
+  if [ -f "$CONFIG_PATH" ]; then
+    $SUDO chown root:xray "$CONFIG_PATH"
+    $SUDO chmod 640 "$CONFIG_PATH"
+  fi
+  if [ -f "$CONFIG_PATH.vless_link.txt" ]; then
+    $SUDO chown root:xray "$CONFIG_PATH.vless_link.txt"
+    $SUDO chmod 640 "$CONFIG_PATH.vless_link.txt"
+  fi
+  $SUDO chown -R xray:xray "$(dirname "$LOG_PATH")"
+  $SUDO chmod 700 "$(dirname "$LOG_PATH")"
+  $SUDO touch "$LOG_PATH"
+  $SUDO chown xray:xray "$LOG_PATH"
+  $SUDO chmod 640 "$LOG_PATH"
+}
+
 install() {
   if command -v xray >/dev/null 2>&1; then
     echo "检测到已安装 Xray：$(xray version 2>&1 | awk '/Xray/{print $2}')"
@@ -70,9 +98,7 @@ configure() {
 
   if [ ! -f "$CONFIG_PATH" ]; then
     $SUDO mkdir -p "$(dirname "$CONFIG_PATH")" "$(dirname "$LOG_PATH")"
-    $SUDO touch "$CONFIG_PATH"
-    $SUDO chown -R nobody:nogroup "$(dirname "$CONFIG_PATH")"
-    $SUDO chown -R nobody:nogroup "$(dirname "$LOG_PATH")"
+    fix_permissions
     GEN_UUID=$(/usr/local/bin/xray uuid 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || true)
     if [ -z "$GEN_UUID" ]; then
       GEN_UUID=$(hexdump -n 16 -e '4/1 "%02x" "-" 2/1 "%02x" "-" 2/1 "%02x" "-" 2/1 "%02x" "-" 6/1 "%02x"' /dev/urandom 2>/dev/null || echo "c2f9d863-8a3c-4e8a-9f12-0b1a2c3d4e5f")
@@ -218,16 +244,19 @@ configure() {
   ]
 }
 EOF
-    $SUDO chmod 600 "$CONFIG_PATH"
+    fix_permissions
 
     $SUDO rm -f "$CONFIG_PATH.vless_link.txt"
     if [ "$VLESS_ENABLED" = true ]; then
       VLESS_LINK="vless://${UUID}@${SERVER_IP}:${PORT}?type=tcp&security=reality&pbk=${PUBLIC_KEY}&fp=chrome&sni=${REALITY_DOMAIN}&sid=22&flow=xtls-rprx-vision#VLESS-REALITY"
       echo "$VLESS_LINK" | $SUDO tee "$CONFIG_PATH.vless_link.txt" >/dev/null
-      $SUDO chmod 600 "$CONFIG_PATH.vless_link.txt"
+      $SUDO chown root:xray "$CONFIG_PATH.vless_link.txt"
+      $SUDO chmod 640 "$CONFIG_PATH.vless_link.txt"
     fi
   fi
 
+  # 即使跳过重配（如选 N），也要修复历史错误权限，否则 restart 必失败。
+  fix_permissions
   $SUDO systemctl daemon-reload
   $SUDO systemctl restart xray.service 2>/dev/null || $SUDO systemctl start xray.service
 
@@ -266,14 +295,25 @@ main() {
       esac
     fi
 
+    CONFIGURED="n"
     if [ -t 0 ]; then
       read -p "是否执行配置？[y/N]: " CONFIG_INPUT
       case "$CONFIG_INPUT" in
-        [yY]|[yY][eE][sS]) configure ;;
+        [yY]|[yY][eE][sS]) configure; CONFIGURED="y" ;;
         *) ;;
       esac
     else
       configure
+      CONFIGURED="y"
+    fi
+    if [ "$CONFIGURED" != "y" ] && [ -f "$CONFIG_PATH" ]; then
+      # 自愈：即使用户跳过配置，也修复历史错误权限（nobody:600 导致 permission denied）。
+      fix_permissions
+      $SUDO systemctl daemon-reload || true
+      if ! $SUDO systemctl is-active --quiet xray.service 2>/dev/null; then
+        echo "检测到服务未运行，尝试修复后重启..."
+        $SUDO systemctl restart xray.service || $SUDO systemctl start xray.service
+      fi
     fi
     return 0
   fi
